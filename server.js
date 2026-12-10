@@ -848,13 +848,14 @@ async function factSystem(styleGuide) {
   return `You are a rigorous, fair-minded fact-checker for Persuasion magazine.\n\n${dateContext()}\n\n<guide>\n${guideFor('fact-check', styleGuide)}\n</guide>${await rules.rulesForPrompt('factCheck')}`;
 }
 
-// Fact-check cost controls. Most of the cost is the model reading web pages,
-// so the levers are: how many claims, how many searches/fetches per claim, and
-// how much of each page is read (plus caching and filtering in lib/claude.js).
-const MAX_CLAIMS = 30;
+// Fact-check settings. Accuracy comes first: every checkable claim is checked
+// and the checker gets a generous research budget. Cost is controlled by
+// caching and filtering (lib/claude.js), which make re-reading pages cheap,
+// and by the spending caps (lib/budget.js), which only stop runaways.
+const MAX_CLAIMS = 150;          // safety ceiling only; real pieces don't get near it
 const BATCH_SIZE = 3;
 const BATCH_CONCURRENCY = 4;
-const MAX_SECOND_OPINION = 12;
+const MAX_SECOND_OPINION = 25;
 
 async function extractClaims(article, { guidance, styleGuide, meter }) {
   const prompt = `${editorNotes(guidance)}
@@ -862,7 +863,7 @@ async function extractClaims(article, { guidance, styleGuide, meter }) {
 ${article}
 </article>
 
-Identify the checkable factual claims in this article, following the guide. Skip opinions, arguments, predictions, and rhetoric, and skip common knowledge no reasonable reader would doubt. If there are more than ${MAX_CLAIMS}, keep the ${MAX_CLAIMS} that matter most (quotes, numbers, claims about named people, and anything legally sensitive come first).
+Identify every checkable factual claim in this article, following the guide. Skip opinions, arguments, predictions, and rhetoric.
 
 For each claim:
 - quote: the exact words from the article that contain the claim (copied character for character, without markup; a clause or sentence, at most about 40 words)
@@ -870,11 +871,11 @@ For each claim:
 - category, priority (how much it matters if wrong)
 - linked_url: if the author linked a source for this claim in the same sentence, that URL exactly as written in the article; otherwise ""
 - legal_sensitivity: true if it alleges wrongdoing or misconduct by an identifiable person or organization, or concerns a private individual`;
-  const { json } = await callClaude({ task: 'fact-extract', ...TASKS.factExtract, system: await factSystem(styleGuide), prompt, schema: EXTRACT_SCHEMA, maxTokens: 16000, meter });
+  const { json } = await callClaude({ task: 'fact-extract', ...TASKS.factExtract, system: await factSystem(styleGuide), prompt, schema: EXTRACT_SCHEMA, maxTokens: 32000, meter });
   const order = { high: 0, medium: 1, low: 2 };
   const claims = json.claims || [];
   if (claims.length <= MAX_CLAIMS) return claims;
-  // Over the cap: drop the lowest-priority claims, keeping article order.
+  // Over the safety ceiling: drop the lowest-priority claims, keeping article order.
   const keep = new Set(claims.map((c, i) => ({ c, i })).sort((a, b) => (order[a.c.priority] ?? 1) - (order[b.c.priority] ?? 1) || a.i - b.i).slice(0, MAX_CLAIMS).map(x => x.i));
   return claims.filter((_, i) => keep.has(i));
 }
@@ -902,14 +903,14 @@ async function verifyBatch(article, batch, { styleGuide, articleLinks, meter, se
 ${claimLines(batch, { prior: true })}
 </claims_to_check>
 
-You are giving a second opinion on these claims. Another checker has already looked at them; their verdict and sources are shown. Check each claim yourself — you can start from their sources, but don't assume they were right in either direction. For a claim with an author's linked source, look at that page too. Use searches sparingly: one or two well-chosen searches per claim, and only fetch pages that are likely to settle the question. Prefer primary and established sources.
+You are giving a second opinion on these claims. Another checker has already looked at them; their verdict and sources are shown. Check each claim yourself — you can start from their sources, but don't assume they were right in either direction. For a claim with an author's linked source, look at that page too. Don't rely on search snippets for exact wording, figures, dates or quotes — read the page. Prefer primary and established sources.
 
 ${VERIFY_OUTPUT}`
     : `<claims_to_check>
 ${claimLines(batch)}
 </claims_to_check>
 
-Check each claim above, following the guide. For a claim with an author's linked source, fetch that page first and see whether it supports the claim. Then search as needed, but economically: usually one well-chosen search per claim is enough, and only fetch a page when the search results don't settle the question. Prefer primary and established sources. Don't search for things that are common knowledge.
+Check each claim above, following the guide. For a claim with an author's linked source, fetch that page first and see whether it supports the claim. Then search as needed. Don't rely on search snippets for exact wording, figures, dates or quotes — read the page that settles it. Prefer primary and established sources. Avoid near-duplicate searches.
 
 ${VERIFY_OUTPUT}`;
 
@@ -919,8 +920,8 @@ ${VERIFY_OUTPUT}`;
     system: await factSystem(styleGuide),
     // The article is identical for every batch, so it's cached after the first.
     messages: [{ role: 'user', content: [cachedText(`<article>\n${article}\n</article>`), { type: 'text', text: instructions }] }],
-    tools: webTools({ searches: 2 * n + 1, fetches: n + 1, maxContentTokens: 8000 }),
-    maxTokens: 16000, maxContinuations: 3, meter,
+    tools: webTools({ searches: 3 * n + 2, fetches: 2 * n + 2, maxContentTokens: 30000 }),
+    maxTokens: 32000, maxContinuations: 6, meter,
   });
 
   let parsed = extractJson(result.text);
@@ -1071,7 +1072,7 @@ app.post('/api/fact-check', async (req, res) => {
   if (!article || !article.trim()) return res.status(400).json({ error: 'Article text is required' });
 
   const stream = openStream(res);
-  const limits = await budget.getLimits().catch(() => ({ factCheckRunUSD: 10 }));
+  const limits = await budget.getLimits().catch(() => ({ factCheckRunUSD: 25 }));
   const meter = { cost: 0, limit: limits.factCheckRunUSD };
 
   try {
@@ -1119,7 +1120,7 @@ app.post('/api/fact-check/second-opinion', async (req, res) => {
   if (!Array.isArray(input) || !input.length) return res.status(400).json({ error: 'No claims to re-check.' });
 
   const stream = openStream(res);
-  const limits = await budget.getLimits().catch(() => ({ secondOpinionRunUSD: 10 }));
+  const limits = await budget.getLimits().catch(() => ({ secondOpinionRunUSD: 20 }));
   const meter = { cost: 0, limit: limits.secondOpinionRunUSD };
   try {
     const articleLinks = linksIn(parseLite(article));

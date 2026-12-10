@@ -444,7 +444,7 @@ function updateSecondOpinionButton() {
   const btn = $('fc-second-btn');
   btn.classList.toggle('hidden', n === 0);
   btn.disabled = false;
-  btn.textContent = `Get a second opinion on ${Math.min(n, 12)} claim${n === 1 ? '' : 's'}`;
+  btn.textContent = `Get a second opinion on ${Math.min(n, 25)} claim${n === 1 ? '' : 's'}`;
 }
 
 $('fc-second-btn').addEventListener('click', async () => {

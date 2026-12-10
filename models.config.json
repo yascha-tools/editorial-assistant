@@ -42,10 +42,10 @@
   },
   "webSearchCostPerThousand": 10,
   "budget": {
-    "_comment": "Spending limits in USD (estimates at list prices). The daily limit and per-run caps can be changed on /admin; these are the defaults. Web research (fact-checks) stops at the daily limit; everything else keeps working up to twice the limit.",
-    "dailyUSD": 50,
-    "factCheckRunUSD": 10,
-    "secondOpinionRunUSD": 10,
+    "_comment": "Spending limits in USD (estimates at list prices) to stop runaways, set well above a normal day. The daily limit and per-run caps can be changed on /admin; these are the defaults. Web research (fact-checks) stops at the daily limit; everything else keeps working up to twice the limit.",
+    "dailyUSD": 75,
+    "factCheckRunUSD": 25,
+    "secondOpinionRunUSD": 20,
     "alertAtFraction": 0.8
   }
 }
