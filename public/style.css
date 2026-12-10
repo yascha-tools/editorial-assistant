@@ -826,6 +826,10 @@ sup.v-incorrect { color: #dc2626; } sup.v-imprecise { color: #ea580c; } sup.v-un
 .claim-quote { font-family: Georgia, serif; color: #111827; }
 .claim-restated { color: #374151; font-size: 0.85rem; margin-top: 0.2rem; font-style: italic; }
 .correction { margin-top: 0.3rem; background: #f0fdf4; border-left: 3px solid #16a34a; padding: 0.3rem 0.5rem; }
+.second-note { margin-top: 0.3rem; font-size: 0.8rem; font-weight: 600; color: #5b21b6; }
+.second-note em { font-style: normal; text-decoration: line-through; color: #6b7280; font-weight: 500; }
+.cost-note { color: #6b7280; font-size: 0.85em; margin-left: 0.35rem; white-space: nowrap; }
+#fc-second-status { margin-top: -0.25rem; }
 .sources { margin-top: 0.35rem; font-size: 0.8rem; }
 .sources a { color: #0d9488; }
 .issue-list.compact .issue-item { padding: 0.45rem 0.6rem; font-size: 0.85rem; }
@@ -918,3 +922,12 @@ mark.ce-accepted { background: #dcfce7; border-bottom-color: #16a34a; }
 .ig-add { flex: 0 0 160px; display: flex; flex-direction: column; gap: 0.4rem; justify-content: center; align-items: stretch; border: 1px dashed #d1d5db; border-radius: 6px; padding: 1rem; height: 350px; }
 #social-panel-igcards.drag-over { outline: 3px dashed #0d9488; outline-offset: 4px; }
 @media (max-width: 900px) { .title-row { grid-template-columns: 1fr; } .under-textarea { flex-direction: column; } }
+
+/* Admin: spending */
+.meter { height: 8px; background: #e5e7eb; border-radius: 4px; overflow: hidden; margin: 0.4rem 0 0.8rem; max-width: 420px; }
+.meter-fill { height: 100%; background: #16a34a; }
+.meter-fill.near { background: #d97706; }
+.meter-fill.over { background: #dc2626; }
+.budget-form { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-end; margin-bottom: 0.5rem; }
+.budget-form label { display: flex; flex-direction: column; font-size: 0.85rem; gap: 0.2rem; }
+.budget-form input { width: 9rem; padding: 0.35rem 0.5rem; }

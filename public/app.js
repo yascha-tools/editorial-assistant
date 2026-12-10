@@ -311,18 +311,19 @@ const SEVERITY = { incorrect: 0, imprecise: 1, unsupported: 2 };
 const VERDICT_LABEL = { incorrect: 'Incorrect', imprecise: 'Imprecise', unsupported: 'Unsupported', correct: 'Correct', opinion: 'Opinion' };
 
 function fcItem(c, r, { compact = false } = {}) {
-  const verdict = r ? r.verdict : 'pending';
+  const verdict = r && !r.unchecked ? r.verdict : 'pending';
   const legal = (r && r.legal_sensitivity) || c.legal_sensitivity;
   const sources = r && r.sources && r.sources.length
     ? `<div class="sources">${r.sources.map(s => `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title || s.url)}</a>`).join(' · ')}</div>` : '';
   return `<li class="issue-item fc-item" id="fc-item-${c.id}" data-id="${c.id}">
-    <div class="issue-head"><span class="badge v-${verdict}">${esc(VERDICT_LABEL[verdict] || 'Checking…')}</span>${legal ? '<span class="badge legal">Legal</span>' : ''}${c.start == null ? '<span class="cat warn">not found in text</span>' : ''}</div>
+    <div class="issue-head"><span class="badge v-${verdict}">${esc(r && r.unchecked ? 'Not checked' : VERDICT_LABEL[verdict] || 'Checking…')}</span>${legal ? '<span class="badge legal">Legal</span>' : ''}${c.start == null ? '<span class="cat warn">not found in text</span>' : ''}</div>
     <div class="claim-quote">“${esc(c.quote)}”</div>
     ${compact ? '' : `<div class="claim-restated">${esc(c.claim)}</div>`}
+    ${r && r.secondOpinion ? `<div class="second-note">Second opinion${r.changed && r.priorVerdict ? ` — first check said <em>${esc(VERDICT_LABEL[r.priorVerdict] || r.priorVerdict)}</em>` : r.unchecked ? '' : ' — agrees with the first check'}</div>` : ''}
     ${r ? `<div class="expl">${esc(r.explanation)}</div>` : ''}
     ${r && r.correction ? `<div class="correction"><strong>Accurate version:</strong> ${esc(r.correction)}</div>` : ''}
     ${sources}
-    ${!compact && r && SEVERITY[verdict] != null ? `<div class="item-actions"><button class="mini-btn" data-act="fc-rule">Don't flag this kind of thing again…</button></div>` : ''}
+    ${!compact && r && !r.unchecked && SEVERITY[verdict] != null ? `<div class="item-actions"><button class="mini-btn" data-act="fc-rule">Don't flag this kind of thing again…</button></div>` : ''}
   </li>`;
 }
 
@@ -330,9 +331,9 @@ const FILTER_LABEL = { incorrect: 'Incorrect', imprecise: 'Imprecise', unsupport
 
 function claimMatches(c, filter) {
   const r = fc.results.get(c.id);
-  if (filter === 'pending') return !r;
+  if (filter === 'pending') return !r || !!r.unchecked;
   if (filter === 'legal') return !!((r && r.legal_sensitivity) || c.legal_sensitivity);
-  return !!r && r.verdict === filter;
+  return !!r && !r.unchecked && r.verdict === filter;
 }
 
 function renderFactCheck() {
@@ -340,6 +341,7 @@ function renderFactCheck() {
   // Legend chips double as filters, with counts
   document.querySelectorAll('#fc-legend [data-filter]').forEach(b => {
     const f = b.dataset.filter;
+    if (f === 'pending' && b.firstChild) b.firstChild.textContent = fc.final ? 'Not checked ' : 'Being checked ';
     if (!f) { b.classList.toggle('hidden', !fc.filter); return; }
     const n = claims.filter(c => claimMatches(c, f)).length;
     b.querySelector('.n').textContent = n;
@@ -352,7 +354,7 @@ function renderFactCheck() {
   $('fc-filtered').classList.toggle('hidden', !fc.filter);
   if (fc.filter) {
     const list = claims.filter(c => claimMatches(c, fc.filter)).sort((a, b) => (a.start ?? 1e9) - (b.start ?? 1e9));
-    $('fc-filtered-title').innerHTML = `${esc(FILTER_LABEL[fc.filter])} (${list.length}) <button class="link-btn" data-filter-reset>Show all</button>`;
+    $('fc-filtered-title').innerHTML = `${esc(fc.filter === 'pending' && fc.final ? 'Not checked' : FILTER_LABEL[fc.filter])} (${list.length}) <button class="link-btn" data-filter-reset>Show all</button>`;
     $('fc-filtered-list').innerHTML = list.map(c => fcItem(c, fc.results.get(c.id))).join('') || '<li class="muted">None.</li>';
   }
   const highlights = [];
@@ -363,16 +365,17 @@ function renderFactCheck() {
     const legal = (r && r.legal_sensitivity) || c.legal_sensitivity;
     highlights.push({
       start: c.start, end: c.end, id: `fc${c.id}`,
-      cls: `v-${r ? r.verdict : 'pending'}${legal ? ' legal' : ''}`,
-      label: r && SEVERITY[r.verdict] != null ? '!' : null,
+      cls: `v-${r && !r.unchecked ? r.verdict : 'pending'}${legal ? ' legal' : ''}`,
+      label: r && !r.unchecked && SEVERITY[r.verdict] != null ? '!' : null,
       // (dimmed by CSS when a different category is selected)
-      title: r ? `${VERDICT_LABEL[r.verdict]}: ${r.explanation}` : 'Being checked…',
+      title: r ? (r.unchecked ? r.explanation : `${VERDICT_LABEL[r.verdict]}: ${r.explanation}`) : 'Being checked…',
     });
   }
   $('factcheck-doc').innerHTML = renderDoc(fc.doc, highlights);
 
+  const rank = c => { const r = fc.results.get(c.id); return r.unchecked ? 9 : SEVERITY[r.verdict]; };
   const attention = claims.filter(c => SEVERITY[fc.results.get(c.id)?.verdict] != null)
-    .sort((a, b) => SEVERITY[fc.results.get(a.id).verdict] - SEVERITY[fc.results.get(b.id).verdict] || (a.start ?? 1e9) - (b.start ?? 1e9));
+    .sort((a, b) => rank(a) - rank(b) || (a.start ?? 1e9) - (b.start ?? 1e9));
   const legal = claims.filter(c => fc.results.get(c.id)?.legal_sensitivity || c.legal_sensitivity);
   const fine = claims.filter(c => fc.results.get(c.id)?.verdict === 'correct');
   const pending = claims.filter(c => !fc.results.has(c.id));
@@ -392,11 +395,13 @@ async function runFactCheck() {
   $('factcheck-body').classList.add('hidden');
   const status = $('factcheck-status');
   status.innerHTML = '<span class="spin-inline"></span> Starting fact-check…';
-  fc = { doc: null, claims: new Map(), results: new Map(), final: false, filter: '' };
   const p = basePayload();
+  fc = { doc: null, claims: new Map(), results: new Map(), final: false, filter: '', article: p.article, styleGuide: guideOverride('factCheck'), cost: 0 };
+  $('fc-second-btn').classList.add('hidden');
+  $('fc-second-status').classList.add('hidden');
   let failed = false;
   try {
-    await stream('/api/fact-check', { article: p.article, guidance: p.guidance, deep: $('factcheck-deep').checked, styleGuide: guideOverride('factCheck') }, ev => {
+    await stream('/api/fact-check', { article: p.article, guidance: p.guidance, styleGuide: fc.styleGuide }, ev => {
       if (ev.type === 'progress') status.innerHTML = `<span class="spin-inline"></span> ${esc(ev.message)}`;
       if (ev.type === 'claims') {
         fc.doc = ev.doc;
@@ -405,19 +410,74 @@ async function runFactCheck() {
         renderFactCheck();
       }
       if (ev.type === 'verdicts') { ev.results.forEach(r => fc.results.set(r.id, r)); renderFactCheck(); }
-      if (ev.type === 'final') { fc.results = new Map(ev.results.map(r => [r.id, r])); fc.final = true; renderFactCheck(); }
+      if (ev.type === 'final') { fc.results = new Map(ev.results.map(r => [r.id, r])); fc.final = true; fc.cost = ev.cost || 0; fc.capped = ev.capped; fc.limit = ev.limit; renderFactCheck(); }
       if (ev.type === 'error') { failed = true; status.innerHTML = `<span class="inline-error">Fact-check failed: ${esc(ev.error)}</span>`; }
     });
     if (!failed) {
-      const flagged = [...fc.results.values()].filter(r => SEVERITY[r.verdict] != null).length;
-      status.textContent = fc.claims.size
-        ? `Done — checked ${fc.claims.size} claims; ${flagged} need${flagged === 1 ? 's' : ''} attention.`
-        : 'No checkable factual claims found.';
+      const flagged = [...fc.results.values()].filter(r => SEVERITY[r.verdict] != null && !r.unchecked).length;
+      const unchecked = [...fc.results.values()].filter(r => r.unchecked).length;
+      const why = fc.capped ? `this fact-check reached its $${esc(String(fc.limit))} spending cap` : 'see the notes on each';
+      status.innerHTML = fc.claims.size
+        ? `Done — checked ${fc.claims.size - unchecked} claims; ${flagged} need${flagged === 1 ? 's' : ''} attention.${unchecked ? ` <span class="inline-error">${unchecked} not checked (${why}).</span>` : ''} <span class="cost-note">Estimated cost: ${money(fc.cost)}</span>`
+        : `No checkable factual claims found. <span class="cost-note">Estimated cost: ${money(fc.cost)}</span>`;
+      updateSecondOpinionButton();
     }
   } catch (e) {
     status.innerHTML = `<span class="inline-error">Fact-check failed: ${esc(e.message)}</span>`;
   }
 }
+
+function money(n) { return `$${(Number(n) || 0).toFixed(2)}`; }
+
+// Claims worth a second opinion: everything flagged, plus legally sensitive ones.
+function secondOpinionCandidates() {
+  if (!fc || !fc.final) return [];
+  return [...fc.claims.values()].filter(c => {
+    const r = fc.results.get(c.id);
+    if (!r || r.unchecked || r.secondOpinion) return false;
+    return SEVERITY[r.verdict] != null || r.legal_sensitivity || c.legal_sensitivity;
+  }).sort((a, b) => (SEVERITY[fc.results.get(a.id).verdict] ?? 9) - (SEVERITY[fc.results.get(b.id).verdict] ?? 9));
+}
+
+function updateSecondOpinionButton() {
+  const n = secondOpinionCandidates().length;
+  const btn = $('fc-second-btn');
+  btn.classList.toggle('hidden', n === 0);
+  btn.disabled = false;
+  btn.textContent = `Get a second opinion on ${Math.min(n, 12)} claim${n === 1 ? '' : 's'}`;
+}
+
+$('fc-second-btn').addEventListener('click', async () => {
+  const list = secondOpinionCandidates();
+  if (!list.length) return;
+  const btn = $('fc-second-btn');
+  const st = $('fc-second-status');
+  btn.disabled = true;
+  st.classList.remove('hidden');
+  st.innerHTML = '<span class="spin-inline"></span> Starting second opinion…';
+  const payload = list.map(c => {
+    const r = fc.results.get(c.id);
+    return { id: c.id, claim: c.claim, quote: c.quote, linked_url: c.linked_url, legal_sensitivity: c.legal_sensitivity, prior: { verdict: r.verdict, explanation: r.explanation, correction: r.correction, sources: r.sources } };
+  });
+  let failed = false, cost = 0, changed = 0, done = 0, capped = false;
+  try {
+    await stream('/api/fact-check/second-opinion', { article: fc.article, styleGuide: fc.styleGuide, claims: payload }, ev => {
+      if (ev.type === 'progress') st.innerHTML = `<span class="spin-inline"></span> ${esc(ev.message)}`;
+      if (ev.type === 'final') {
+        for (const r of ev.results) { if (!r.unchecked) { fc.results.set(r.id, r); done++; if (r.changed) changed++; } }
+        cost = ev.cost || 0; capped = ev.capped;
+        renderFactCheck();
+      }
+      if (ev.type === 'error') { failed = true; st.innerHTML = `<span class="inline-error">Second opinion failed: ${esc(ev.error)}</span>`; }
+    });
+    if (!failed) {
+      st.innerHTML = `Second opinion done on ${done} claim${done === 1 ? '' : 's'}: ${changed ? `${changed} verdict${changed === 1 ? '' : 's'} changed` : 'no verdicts changed'}.${capped ? ' <span class="inline-error">Stopped early at the spending cap.</span>' : ''} <span class="cost-note">Estimated cost: ${money(cost)}</span>`;
+    }
+  } catch (e) {
+    st.innerHTML = `<span class="inline-error">Second opinion failed: ${esc(e.message)}</span>`;
+  }
+  updateSecondOpinionButton();
+});
 
 $('factcheck-section').addEventListener('click', e => {
   const chip = e.target.closest('#fc-legend [data-filter], [data-filter-reset]');

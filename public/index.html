@@ -14,6 +14,7 @@
       <div class="header-actions">
         <a class="toggle-btn" href="/rules">House Rules</a>
         <button id="toggle-style-guides" class="toggle-btn">Style Guides</button>
+        <a class="toggle-btn" href="/admin" title="Spending, model upgrades, rule approvals (admin password)">Admin</a>
       </div>
     </div>
     <p class="subtitle">Headlines, social copy, copy-editing, and fact-checking</p>
@@ -80,7 +81,6 @@
         <label class="checkbox-label"><input type="checkbox" id="task-social"> Social Media Copy</label>
         <label class="checkbox-label"><input type="checkbox" id="task-copyedit"> Copy-Edit</label>
         <label class="checkbox-label"><input type="checkbox" id="task-factcheck"> Fact-Check</label>
-        <label class="checkbox-label sub-option" title="Uses the most capable (and more expensive) model for verification. Worth it for legally sensitive or high-stakes pieces."><input type="checkbox" id="factcheck-deep"> Deep check</label>
       </div>
 
       <button id="process-btn">Process Article</button>
@@ -135,8 +135,9 @@
       </div>
 
       <div id="factcheck-section" class="result-box hidden">
-        <div class="result-header"><h2>Fact-Check</h2></div>
+        <div class="result-header"><h2>Fact-Check</h2><button type="button" class="secondary-btn hidden" id="fc-second-btn" title="Re-checks only the flagged and legally sensitive claims (up to 12) with our most capable, most expensive model (Fable).">Second opinion</button></div>
         <div id="factcheck-status" class="section-status"></div>
+        <div id="fc-second-status" class="section-status hidden"></div>
         <div id="factcheck-body" class="hidden">
           <div class="legend" id="fc-legend">
             <button type="button" class="hl v-incorrect" data-filter="incorrect">Incorrect <span class="n"></span></button>

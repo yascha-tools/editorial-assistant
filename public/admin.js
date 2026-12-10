@@ -27,6 +27,10 @@
     let alerts = '';
     if (m.actionNeeded) alerts += `<div class="alert">Quarterly model review: newer models are available — see <strong>Models</strong> below.</div>`;
     if (pending.length) alerts += `<div class="alert">${pending.length} rule${pending.length === 1 ? '' : 's'} waiting for your approval.</div>`;
+    const b = state.budget;
+    if (b && b.spentToday >= b.dailyUSD) alerts += `<div class="alert">Today's AI spending ($${b.spentToday.toFixed(2)}) has reached the daily limit of $${b.dailyUSD}. Fact-checks are paused until tomorrow (UTC) unless you raise the limit below.</div>`;
+    if (state.security && !state.security.appPasswordSet) alerts += `<div class="alert">APP_PASSWORD isn't set on Render, so the tool accepts the default password, which is visible in the public code. Set APP_PASSWORD under Environment on Render.</div>`;
+    if (state.security && !state.security.sessionSecretSet) alerts += `<div class="alert subtle">SESSION_SECRET isn't set on Render. The tool is safe without it, but everyone gets logged out whenever it restarts. Set SESSION_SECRET (any long random text) to avoid that.</div>`;
     if (!state.notificationsConfigured) alerts += `<div class="alert subtle">Email alerts are off. To get an email when a rule needs approval or a model review is due, set SMTP_URL and ADMIN_EMAIL on Render.</div>`;
     $('alerts').innerHTML = alerts;
 
@@ -72,8 +76,26 @@
       ${m.due ? `<p><button class="secondary-btn" data-act="snooze">Mark reviewed — ask again next quarter</button></p>` : ''}
       <p class="muted small">Upgrades take effect immediately for everyone. If an approved model ever fails, the tool falls back to the default automatically.</p>`;
 
+    if (b) {
+      const pct = Math.min(100, Math.round(100 * b.spentToday / b.dailyUSD));
+      $('budget').innerHTML = `
+        <p><strong>$${b.spentToday.toFixed(2)}</strong> spent today (UTC) of a <strong>$${b.dailyUSD}</strong> daily limit.</p>
+        <div class="meter"><div class="meter-fill${pct >= 100 ? ' over' : pct >= 80 ? ' near' : ''}" style="width:${pct}%"></div></div>
+        <div class="budget-form">
+          <label>Daily limit ($)<input type="number" min="1" max="1000" step="1" id="b-daily" value="${b.dailyUSD}"></label>
+          <label>Cap per fact-check ($)<input type="number" min="1" max="1000" step="1" id="b-fc" value="${b.factCheckRunUSD}"></label>
+          <label>Cap per second opinion ($)<input type="number" min="1" max="1000" step="1" id="b-so" value="${b.secondOpinionRunUSD}"></label>
+          <button data-act="save-budget">Save limits</button>
+        </div>
+        <p class="muted small">At the daily limit, fact-checking pauses until midnight UTC; the other tools keep working up to twice the limit. If a single fact-check reaches its cap, the remaining claims are marked "not checked". ${state.notificationsConfigured ? 'You get an email at 80% and 100% of the daily limit.' : 'Set SMTP_URL and ADMIN_EMAIL on Render to get an email at 80% and 100% of the daily limit.'} Costs are estimates at list prices; the Anthropic Console has exact figures.</p>`;
+    }
+
     const u = state.usage;
+    const days = (u.byDay || []).slice(-14).reverse();
     $('usage').innerHTML = `<p><strong>$${Number(u.total || 0).toFixed(2)}</strong> estimated over the last 30 days.</p>
+      ${days.length ? `<details class="small"><summary>By day (last 14 days)</summary><table class="data-table"><thead><tr><th>Day (UTC)</th><th>Calls</th><th>Est. cost</th></tr></thead><tbody>
+      ${days.map(r => `<tr><td>${esc(r.day)}</td><td>${r.calls}</td><td>$${Number(r.cost || 0).toFixed(2)}</td></tr>`).join('')}
+      </tbody></table></details>` : ''}
       ${u.byTask.length ? `<table class="data-table"><thead><tr><th>Task</th><th>Model</th><th>Calls</th><th>Web searches</th><th>Est. cost</th></tr></thead><tbody>
       ${u.byTask.map(r => `<tr><td>${esc(r.task)}</td><td><code>${esc(r.model)}</code></td><td>${r.calls}</td><td>${r.searches || 0}</td><td>$${Number(r.cost || 0).toFixed(2)}</td></tr>`).join('')}
       </tbody></table>` : '<p class="muted">No usage recorded yet.</p>'}`;
@@ -101,6 +123,8 @@
         await api('/api/admin/models/revert', { tier: tierRow.dataset.tier });
       } else if (act === 'snooze') {
         await api('/api/admin/models/snooze', {});
+      } else if (act === 'save-budget') {
+        await api('/api/admin/budget', { dailyUSD: $('b-daily').value, factCheckRunUSD: $('b-fc').value, secondOpinionRunUSD: $('b-so').value });
       }
       await load();
     } catch (err) {
