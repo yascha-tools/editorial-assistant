@@ -83,7 +83,10 @@
         <label class="checkbox-label"><input type="checkbox" id="task-factcheck"> Fact-Check</label>
       </div>
 
-      <button id="process-btn">Process Article</button>
+      <div class="process-row">
+        <button id="process-btn">Process Article</button>
+        <span id="cost-estimate" class="cost-estimate" title="Rough estimate of the AI cost, based on what similar runs have cost. The actual cost is shown when each task finishes."></span>
+      </div>
     </div>
 
     <div id="error" class="error hidden"></div>

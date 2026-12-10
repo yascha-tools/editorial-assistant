@@ -81,6 +81,7 @@ $('fetch-doc-btn').addEventListener('click', async () => {
   try {
     const data = await api('/api/fetch-doc', { url });
     articleText.value = data.content;
+    updateCostEstimate();
     formattingSource = 'rich';
     titleTouched = false;
     titleInput.value = data.title || '';
@@ -118,7 +119,48 @@ articleText.addEventListener('paste', async (e) => {
   articleText.setRangeText(insert, start, end, 'end');
   articleText.dispatchEvent(new Event('input'));
 });
+// ---------------- Cost estimates ----------------
+// Rough, learned from past runs (see lib/estimates.js on the server).
+let costModel = null;
+api('/api/cost-estimates', null, 'GET').then(m => { costModel = m; updateCostEstimate(); updateSecondOpinionButton?.(); }).catch(() => {});
+
+function wordCount(text) {
+  return (text || '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_#>]/g, ' ').split(/\s+/).filter(Boolean).length;
+}
+
+// "~$3", "~$2.50", "~$0.40", "under $0.10"
+function approx(n) {
+  if (!(n > 0)) return '';
+  if (n < 0.1) return 'under $0.10';
+  if (n < 1) return `~$${(Math.round(n * 20) / 20).toFixed(2)}`;
+  if (n < 10) { const v = Math.round(n * 2) / 2; return `~$${v % 1 ? v.toFixed(2) : v}`; }
+  return `~$${Math.round(n)}`;
+}
+
+function factCheckEstimate(words) {
+  if (!costModel) return 0;
+  const claims = Math.max(3, Math.round(words / costModel.wordsPerClaim));
+  return claims * costModel.factCheckPerClaim;
+}
+
+function updateCostEstimate() {
+  const el = $('cost-estimate');
+  if (!el) return;
+  const words = wordCount(articleText.value);
+  if (!costModel || words < 50) { el.textContent = ''; return; }
+  const parts = [];
+  if ($('task-headlines').checked) parts.push(['headlines', costModel.headlines]);
+  if ($('task-social').checked) parts.push(['social', costModel.social]);
+  if ($('task-copyedit').checked) parts.push(['copy-edit', costModel.copyEdit * Math.max(1, words / 2000)]);
+  if ($('task-factcheck').checked) parts.push(['fact-check', factCheckEstimate(words)]);
+  if (!parts.length) { el.textContent = ''; return; }
+  const total = parts.reduce((s, p) => s + p[1], 0);
+  el.innerHTML = `Estimated cost: <strong>${approx(total)}</strong>${parts.length > 1 ? ` <span class="muted">(${parts.map(([k, v]) => `${k} ${approx(v)}`).join(' · ')})</span>` : ''}`;
+}
+['task-headlines', 'task-social', 'task-copyedit', 'task-factcheck'].forEach(id => $(id).addEventListener('change', updateCostEstimate));
+
 articleText.addEventListener('input', () => {
+  updateCostEstimate();
   if (!articleText.value.trim()) { formattingSource = 'plain'; return; }
   maybeFillTitle(guessTitle(articleText.value));
 });
@@ -444,7 +486,10 @@ function updateSecondOpinionButton() {
   const btn = $('fc-second-btn');
   btn.classList.toggle('hidden', n === 0);
   btn.disabled = false;
-  btn.textContent = `Get a second opinion on ${Math.min(n, 25)} claim${n === 1 ? '' : 's'}`;
+  const k = Math.min(n, costModel?.maxSecondOpinion || 25);
+  const est = costModel ? approx(k * costModel.secondOpinionPerClaim) : '';
+  btn.textContent = `Get a second opinion on ${k} claim${k === 1 ? '' : 's'}${est ? ` (${est})` : ''}`;
+  btn.title = `Re-checks the flagged and legally sensitive claims with our most capable, most expensive model (Fable).${est ? ` Estimated cost: ${est}.` : ''}`;
 }
 
 $('fc-second-btn').addEventListener('click', async () => {

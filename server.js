@@ -144,6 +144,7 @@ const PORT = process.env.PORT || 3001;
 // ==================== AI SETUP ====================
 const { callClaude, extractJson, webTools, retrievedSources, normalizeUrl, cachedText, tierInfo, setUsageSink, setBudgetGuard, BudgetError, dateContext } = require('./lib/claude');
 const budget = require('./lib/budget');
+const estimates = require('./lib/estimates');
 const storage = require('./lib/storage');
 const rules = require('./lib/rules');
 const modelcheck = require('./lib/modelcheck');
@@ -1067,6 +1068,12 @@ async function verifyAll(article, claims, { styleGuide, articleLinks, meter, str
   return { results: results.flat(), stopReason };
 }
 
+// Rough per-task cost estimates for the UI (learned from past runs).
+app.get('/api/cost-estimates', async (req, res) => {
+  try { res.json({ ...(await estimates.current()), maxSecondOpinion: MAX_SECOND_OPINION }); }
+  catch (e) { res.status(500).json({ error: errorMessage(e) }); }
+});
+
 app.post('/api/fact-check', async (req, res) => {
   const { article, guidance, styleGuide } = req.body || {};
   if (!article || !article.trim()) return res.status(400).json({ error: 'Article text is required' });
@@ -1101,6 +1108,9 @@ app.post('/api/fact-check', async (req, res) => {
       meter.cost = reviewMeter.cost;
     }
     stream.send('final', { results: reviewed, cost: meter.cost, capped: !!stopReason && !stream.closed, limit: meter.limit });
+    if (!stopReason && !stream.closed) {
+      await estimates.recordRun({ kind: 'factCheck', claims: claims.length, words: stripMarkup(article).split(/\s+/).filter(Boolean).length, cost: meter.cost });
+    }
     stream.send('done');
   } catch (error) {
     console.error('Fact-check error:', error);
@@ -1141,6 +1151,7 @@ app.post('/api/fact-check/second-opinion', async (req, res) => {
     const priorById = new Map(claims.map(c => [c.id, c.prior]));
     const out = reviewed.map(r => ({ ...r, secondOpinion: true, changed: !r.unchecked && priorById.get(r.id)?.verdict !== r.verdict, priorVerdict: priorById.get(r.id)?.verdict || null }));
     stream.send('final', { results: out, cost: meter.cost, capped: !!stopReason && !stream.closed, skipped: Math.max(0, input.length - MAX_SECOND_OPINION) });
+    if (!stopReason && !stream.closed) await estimates.recordRun({ kind: 'secondOpinion', claims: claims.length, cost: meter.cost });
     stream.send('done');
   } catch (error) {
     console.error('Second opinion error:', error);
