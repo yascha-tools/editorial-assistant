@@ -142,7 +142,9 @@ const app = express();
 const PORT = process.env.PORT || 3001;
 
 // ==================== AI SETUP ====================
-const { callClaude, extractJson, webTools, retrievedSources, normalizeUrl, tierInfo, setUsageSink, dateContext } = require('./lib/claude');
+const { callClaude, extractJson, webTools, retrievedSources, normalizeUrl, cachedText, tierInfo, setUsageSink, setBudgetGuard, BudgetError, dateContext } = require('./lib/claude');
+const budget = require('./lib/budget');
+const estimates = require('./lib/estimates');
 const storage = require('./lib/storage');
 const rules = require('./lib/rules');
 const modelcheck = require('./lib/modelcheck');
@@ -152,14 +154,15 @@ const { notificationsConfigured } = require('./lib/notify');
 const { tooSimilar, editorNotes, roundsBlock, steeringInstructions, revisionBlock } = require('./lib/options');
 
 // Which model tier and how much thinking each task gets. "standard" is the
-// current Opus; "top" is the current Fable (used for the optional deep fact-check).
+// current Opus; "top" is the current Fable (used only for the fact-check
+// "second opinion" on flagged claims).
 const TASKS = {
   headlines: { tier: 'standard', effort: 'high' },
   social: { tier: 'standard', effort: 'medium' },
   copyEdit: { tier: 'standard', effort: 'high' },
   factExtract: { tier: 'standard', effort: 'medium' },
   factVerify: { tier: 'standard', effort: 'high' },
-  factVerifyDeep: { tier: 'top', effort: 'high' },
+  factSecondOpinion: { tier: 'top', effort: 'high' },
   factReview: { tier: 'standard', effort: 'medium' },
   repairJson: { tier: 'fast', effort: 'low' },
 };
@@ -171,10 +174,15 @@ const PLATFORMS = {
   instagram: { label: 'Instagram', limit: 2200 },
 };
 
-// Session middleware
+// Session middleware. The code is public, so a hard-coded fallback secret would
+// let anyone forge a login cookie; without SESSION_SECRET we use a random one
+// (everyone is simply logged out when the server restarts).
+if (!process.env.SESSION_SECRET) console.warn('[security] SESSION_SECRET is not set; using a random secret for this run.');
+if (!process.env.APP_PASSWORD) console.warn('[security] APP_PASSWORD is not set; the tool is using the default password from the public code.');
+const SESSION_KEY = process.env.SESSION_SECRET || require('crypto').randomBytes(32).toString('hex');
 app.use(cookieSession({
   name: 'session',
-  keys: [process.env.SESSION_SECRET || 'editorial-assistant-secret-key'],
+  keys: [SESSION_KEY],
   maxAge: 30 * 24 * 60 * 60 * 1000 // 30 days
 }));
 
@@ -300,6 +308,7 @@ function guideFor(name, override) {
 }
 
 function errorMessage(e) {
+  if (e instanceof BudgetError) return e.message;
   if (e?.status === 429) return 'The AI service is busy (rate limit). Please try again in a minute.';
   if (e?.status === 529 || e?.status === 503) return 'The AI service is temporarily overloaded. Please try again shortly.';
   if (e?.status === 401) return 'The Anthropic API key is missing or invalid.';
@@ -840,13 +849,22 @@ async function factSystem(styleGuide) {
   return `You are a rigorous, fair-minded fact-checker for Persuasion magazine.\n\n${dateContext()}\n\n<guide>\n${guideFor('fact-check', styleGuide)}\n</guide>${await rules.rulesForPrompt('factCheck')}`;
 }
 
-async function extractClaims(article, { guidance, styleGuide }) {
+// Fact-check settings. Accuracy comes first: every checkable claim is checked
+// and the checker gets a generous research budget. Cost is controlled by
+// caching and filtering (lib/claude.js), which make re-reading pages cheap,
+// and by the spending caps (lib/budget.js), which only stop runaways.
+const MAX_CLAIMS = 150;          // safety ceiling only; real pieces don't get near it
+const BATCH_SIZE = 3;
+const BATCH_CONCURRENCY = 4;
+const MAX_SECOND_OPINION = 25;
+
+async function extractClaims(article, { guidance, styleGuide, meter }) {
   const prompt = `${editorNotes(guidance)}
 <article>
 ${article}
 </article>
 
-Identify the checkable factual claims in this article, following the guide. Skip opinions, arguments, predictions, and rhetoric. If there are more than 40, keep the 40 that matter most (quotes, numbers, claims about named people, and anything legally sensitive come first).
+Identify every checkable factual claim in this article, following the guide. Skip opinions, arguments, predictions, and rhetoric.
 
 For each claim:
 - quote: the exact words from the article that contain the claim (copied character for character, without markup; a clause or sentence, at most about 40 words)
@@ -854,38 +872,63 @@ For each claim:
 - category, priority (how much it matters if wrong)
 - linked_url: if the author linked a source for this claim in the same sentence, that URL exactly as written in the article; otherwise ""
 - legal_sensitivity: true if it alleges wrongdoing or misconduct by an identifiable person or organization, or concerns a private individual`;
-  const { json } = await callClaude({ task: 'fact-extract', ...TASKS.factExtract, system: await factSystem(styleGuide), prompt, schema: EXTRACT_SCHEMA, maxTokens: 16000 });
-  return (json.claims || []).slice(0, 40);
+  const { json } = await callClaude({ task: 'fact-extract', ...TASKS.factExtract, system: await factSystem(styleGuide), prompt, schema: EXTRACT_SCHEMA, maxTokens: 32000, meter });
+  const order = { high: 0, medium: 1, low: 2 };
+  const claims = json.claims || [];
+  if (claims.length <= MAX_CLAIMS) return claims;
+  // Over the safety ceiling: drop the lowest-priority claims, keeping article order.
+  const keep = new Set(claims.map((c, i) => ({ c, i })).sort((a, b) => (order[a.c.priority] ?? 1) - (order[b.c.priority] ?? 1) || a.i - b.i).slice(0, MAX_CLAIMS).map(x => x.i));
+  return claims.filter((_, i) => keep.has(i));
 }
 
-async function verifyBatch(article, batch, { styleGuide, deep, articleLinks }) {
-  const n = batch.length;
-  const prompt = `<article>
-${article}
-</article>
+function claimLines(batch, { prior = false } = {}) {
+  return batch.map(c => {
+    let line = `[${c.id}] ${c.claim}\n    Article wording: "${c.quote}"${c.linked_url ? `\n    Author's linked source: ${c.linked_url}` : ''}`;
+    if (prior && c.prior) {
+      line += `\n    First checker's verdict: ${c.prior.verdict} — ${c.prior.explanation}${c.prior.correction ? ` (suggested: ${c.prior.correction})` : ''}`;
+      if (c.prior.sources?.length) line += `\n    First checker's sources: ${c.prior.sources.map(x => x.url).join(', ')}`;
+    }
+    return line;
+  }).join('\n\n');
+}
 
-<claims_to_check>
-${batch.map(c => `[${c.id}] ${c.claim}\n    Article wording: "${c.quote}"${c.linked_url ? `\n    Author's linked source: ${c.linked_url}` : ''}`).join('\n\n')}
-</claims_to_check>
-
-Check each claim above, following the guide. For a claim with an author's linked source, fetch that page first and see whether it supports the claim. Then search the web as needed — use searches efficiently, and prefer primary and established sources.
-
-When you have finished checking, reply with ONLY a JSON object in a \`\`\`json code block, in this shape:
+const VERIFY_OUTPUT = `When you have finished checking, reply with ONLY a JSON object in a \`\`\`json code block, in this shape:
 {"results": [{"id": <claim number>, "verdict": "correct|incorrect|imprecise|unsupported|opinion", "explanation": "<1-3 sentences: your conclusion and the evidence>", "correction": "<the accurate version, or empty string>", "sources": [{"url": "<a page you actually read or found in search>", "title": "<page title>"}], "legal_sensitivity": <true|false>}]}
 
 Verdict rules: "incorrect" and "imprecise" require a page you read that states something different — cite it in sources. If you simply couldn't confirm the claim, or the author's linked page doesn't say it, the verdict is "unsupported" (never "imprecise"). Include every claim number exactly once. The explanation must state only your final conclusion — no back-and-forth, and never a flag that you then retract.`;
 
-  const task = deep ? TASKS.factVerifyDeep : TASKS.factVerify;
+async function verifyBatch(article, batch, { styleGuide, articleLinks, meter, secondOpinion = false }) {
+  const n = batch.length;
+  const instructions = secondOpinion
+    ? `<claims_to_check>
+${claimLines(batch, { prior: true })}
+</claims_to_check>
+
+You are giving a second opinion on these claims. Another checker has already looked at them; their verdict and sources are shown. Check each claim yourself — you can start from their sources, but don't assume they were right in either direction. For a claim with an author's linked source, look at that page too. Don't rely on search snippets for exact wording, figures, dates or quotes — read the page. Prefer primary and established sources.
+
+${VERIFY_OUTPUT}`
+    : `<claims_to_check>
+${claimLines(batch)}
+</claims_to_check>
+
+Check each claim above, following the guide. For a claim with an author's linked source, fetch that page first and see whether it supports the claim. Then search as needed. Don't rely on search snippets for exact wording, figures, dates or quotes — read the page that settles it. Prefer primary and established sources. Avoid near-duplicate searches.
+
+${VERIFY_OUTPUT}`;
+
+  const task = secondOpinion ? TASKS.factSecondOpinion : TASKS.factVerify;
   const result = await callClaude({
-    task: deep ? 'fact-verify-deep' : 'fact-verify', ...task,
-    system: await factSystem(styleGuide), prompt,
-    tools: webTools({ searches: 3 * n + 2, fetches: 2 * n + 2 }), maxTokens: 32000,
+    task: secondOpinion ? 'fact-second-opinion' : 'fact-verify', ...task,
+    system: await factSystem(styleGuide),
+    // The article is identical for every batch, so it's cached after the first.
+    messages: [{ role: 'user', content: [cachedText(`<article>\n${article}\n</article>`), { type: 'text', text: instructions }] }],
+    tools: webTools({ searches: 3 * n + 2, fetches: 2 * n + 2, maxContentTokens: 30000 }),
+    maxTokens: 32000, maxContinuations: 6, meter,
   });
 
   let parsed = extractJson(result.text);
   if (!parsed || !Array.isArray(parsed.results)) {
     const repair = await callClaude({
-      task: 'fact-repair-json', ...TASKS.repairJson, schema: VERIFY_JSON_SCHEMA, maxTokens: 8000,
+      task: 'fact-repair-json', ...TASKS.repairJson, schema: VERIFY_JSON_SCHEMA, maxTokens: 8000, meter,
       prompt: `Convert this fact-check write-up into the JSON shape required. Do not change any conclusions.\n\nClaim numbers: ${batch.map(c => c.id).join(', ')}\n\n${result.text}`,
     });
     parsed = repair.json;
@@ -924,7 +967,7 @@ Verdict rules: "incorrect" and "imprecise" require a page you read that states s
   });
 }
 
-async function reviewFlags(results, claims, { styleGuide }) {
+async function reviewFlags(results, claims, { styleGuide, meter }) {
   const flagged = results.filter(r => ['incorrect', 'imprecise', 'unsupported'].includes(r.verdict) && !r.error);
   if (!flagged.length) return results;
   const claimById = new Map(claims.map(c => [c.id, c]));
@@ -941,7 +984,7 @@ Set keep_flag to false if: the explanation itself indicates the claim is accurat
 For flags you keep, you may adjust the verdict, and rewrite the explanation so it states only the conclusion and the evidence in 1-3 sentences, without hedging or narrating the checking process. For flags you drop, set verdict to "correct" (or "opinion" if it isn't a factual claim) and give a one-sentence explanation.
 Return a review for every flag id.`;
   try {
-    const { json } = await callClaude({ task: 'fact-review', ...TASKS.factReview, system: await factSystem(styleGuide), prompt, schema: REVIEW_SCHEMA, maxTokens: 12000 });
+    const { json } = await callClaude({ task: 'fact-review', ...TASKS.factReview, system: await factSystem(styleGuide), prompt, schema: REVIEW_SCHEMA, maxTokens: 12000, meter });
     const reviews = new Map((json.reviews || []).map(r => [Number(r.id), r]));
     return results.map(r => {
       const rev = reviews.get(r.id);
@@ -981,63 +1024,142 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
-app.post('/api/fact-check', async (req, res) => {
-  const { article, guidance, styleGuide, deep = false } = req.body || {};
-  if (!article || !article.trim()) return res.status(400).json({ error: 'Article text is required' });
-
+function openStream(res) {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
-  const send = (type, data = {}) => res.write(`data: ${JSON.stringify({ type, ...data })}\n\n`);
-  const heartbeat = setInterval(() => res.write(': keep-alive\n\n'), 15000);
-  let closed = false;
-  res.on('close', () => { if (!res.writableEnded) closed = true; clearInterval(heartbeat); });
+  const state = { closed: false };
+  const heartbeat = setInterval(() => { if (!state.closed) res.write(': keep-alive\n\n'); }, 15000);
+  res.on('close', () => { if (!res.writableEnded) state.closed = true; clearInterval(heartbeat); });
+  state.send = (type, data = {}) => { if (!state.closed) res.write(`data: ${JSON.stringify({ type, ...data })}\n\n`); };
+  state.end = () => { clearInterval(heartbeat); res.end(); };
+  return state;
+}
+
+function notChecked(c, why) {
+  return { id: c.id, verdict: 'unsupported', explanation: why, correction: '', sources: [], legal_sensitivity: c.legal_sensitivity, error: true, unchecked: true };
+}
+
+// Verify claims in small batches. Stops starting new batches if the editor
+// closes the page or the run reaches its spending cap.
+async function verifyAll(article, claims, { styleGuide, articleLinks, meter, stream, secondOpinion = false }) {
+  const batches = [];
+  for (let i = 0; i < claims.length; i += BATCH_SIZE) batches.push(claims.slice(i, i + BATCH_SIZE));
+  let done = 0;
+  let stopReason = null;
+  const results = await mapLimit(batches, BATCH_CONCURRENCY, async (batch) => {
+    if (stream.closed && !stopReason) stopReason = 'The fact-check was stopped because the page was closed.';
+    if (!stopReason && meter.cost >= meter.limit) stopReason = `Not checked: this run reached its $${meter.limit} spending cap. An admin can raise the cap on /admin.`;
+    if (stopReason) return batch.map(c => notChecked(c, stopReason));
+    let out;
+    try {
+      out = await verifyBatch(article, batch, { styleGuide, articleLinks, meter, secondOpinion });
+    } catch (e) {
+      console.error('Verify batch failed:', e);
+      if (e instanceof BudgetError) stopReason = `Not checked: ${e.message}`;
+      out = batch.map(c => notChecked(c, e instanceof BudgetError ? stopReason : `Could not be checked: ${errorMessage(e)}`));
+    }
+    done += batch.length;
+    stream.send('verdicts', { results: out, cost: meter.cost });
+    stream.send('progress', { message: `Checked ${done} of ${claims.length} claims...` });
+    return out;
+  });
+  return { results: results.flat(), stopReason };
+}
+
+// Rough per-task cost estimates for the UI (learned from past runs).
+app.get('/api/cost-estimates', async (req, res) => {
+  try { res.json({ ...(await estimates.current()), maxSecondOpinion: MAX_SECOND_OPINION }); }
+  catch (e) { res.status(500).json({ error: errorMessage(e) }); }
+});
+
+app.post('/api/fact-check', async (req, res) => {
+  const { article, guidance, styleGuide } = req.body || {};
+  if (!article || !article.trim()) return res.status(400).json({ error: 'Article text is required' });
+
+  const stream = openStream(res);
+  const limits = await budget.getLimits().catch(() => ({ factCheckRunUSD: 25 }));
+  const meter = { cost: 0, limit: limits.factCheckRunUSD };
 
   try {
     const doc = parseLite(article);
     const articleLinks = linksIn(doc);
-    send('progress', { message: 'Identifying claims to check...' });
-    const rawClaims = await extractClaims(article, { guidance, styleGuide });
+    stream.send('progress', { message: 'Identifying claims to check...' });
+    const rawClaims = await extractClaims(article, { guidance, styleGuide, meter });
     const used = [];
     const claims = rawClaims.map((c, i) => {
       const loc = locate(doc, c.quote, '', used);
       if (loc) used.push(loc);
       return { ...c, id: i + 1, start: loc ? loc.start : null, end: loc ? loc.end : null };
     });
-    send('claims', { doc: publicDoc(doc), claims });
-    if (!claims.length) { send('final', { results: [] }); send('done'); return; }
+    stream.send('claims', { doc: publicDoc(doc), claims });
+    if (!claims.length) { stream.send('final', { results: [], cost: meter.cost }); stream.send('done'); return; }
 
-    const batches = [];
-    for (let i = 0; i < claims.length; i += 4) batches.push(claims.slice(i, i + 4));
-    let done = 0;
-    send('progress', { message: `Checking ${claims.length} claims against the web${deep ? ' (deep check)' : ''}...` });
-    const batchResults = await mapLimit(batches, 4, async (batch) => {
-      if (closed) return [];
-      let results;
-      try {
-        results = await verifyBatch(article, batch, { styleGuide, deep, articleLinks });
-      } catch (e) {
-        console.error('Verify batch failed:', e);
-        results = batch.map(c => ({ id: c.id, verdict: 'unsupported', explanation: `Could not be checked: ${errorMessage(e)}`, correction: '', sources: [], legal_sensitivity: c.legal_sensitivity, error: true }));
-      }
-      done += batch.length;
-      send('verdicts', { results });
-      send('progress', { message: `Checked ${done} of ${claims.length} claims...` });
-      return results;
-    });
+    stream.send('progress', { message: `Checking ${claims.length} claims against the web...` });
+    const { results, stopReason } = await verifyAll(article, claims, { styleGuide, articleLinks, meter, stream });
 
-    send('progress', { message: 'Final review of flagged claims...' });
-    const reviewed = await reviewFlags(batchResults.flat(), claims, { styleGuide });
-    send('final', { results: reviewed });
-    send('done');
+    let reviewed = results;
+    if (!stream.closed) {
+      stream.send('progress', { message: 'Final review of flagged claims...' });
+      // The review is cheap (no web access), so it runs even if the cap was hit.
+      const reviewMeter = { cost: meter.cost };
+      reviewed = await reviewFlags(results, claims, { styleGuide, meter: reviewMeter });
+      meter.cost = reviewMeter.cost;
+    }
+    stream.send('final', { results: reviewed, cost: meter.cost, capped: !!stopReason && !stream.closed, limit: meter.limit });
+    if (!stopReason && !stream.closed) {
+      await estimates.recordRun({ kind: 'factCheck', claims: claims.length, words: stripMarkup(article).split(/\s+/).filter(Boolean).length, cost: meter.cost });
+    }
+    stream.send('done');
   } catch (error) {
     console.error('Fact-check error:', error);
-    send('error', { error: errorMessage(error) });
-    send('done');
+    stream.send('error', { error: errorMessage(error) });
+    stream.send('done');
   } finally {
-    clearInterval(heartbeat);
-    res.end();
+    console.log(`[fact-check] finished; estimated cost $${meter.cost.toFixed(2)}`);
+    stream.end();
+  }
+});
+
+// Second opinion: re-check only the claims that were flagged (or are legally
+// sensitive) with the most capable model, instead of re-running everything.
+app.post('/api/fact-check/second-opinion', async (req, res) => {
+  const { article, styleGuide, claims: input } = req.body || {};
+  if (!article || !article.trim()) return res.status(400).json({ error: 'Article text is required' });
+  if (!Array.isArray(input) || !input.length) return res.status(400).json({ error: 'No claims to re-check.' });
+
+  const stream = openStream(res);
+  const limits = await budget.getLimits().catch(() => ({ secondOpinionRunUSD: 20 }));
+  const meter = { cost: 0, limit: limits.secondOpinionRunUSD };
+  try {
+    const articleLinks = linksIn(parseLite(article));
+    const claims = input.slice(0, MAX_SECOND_OPINION).map(c => ({
+      id: Number(c.id), claim: String(c.claim || ''), quote: String(c.quote || ''), linked_url: String(c.linked_url || ''),
+      legal_sensitivity: !!c.legal_sensitivity,
+      prior: c.prior ? { verdict: String(c.prior.verdict || ''), explanation: String(c.prior.explanation || ''), correction: String(c.prior.correction || ''), sources: Array.isArray(c.prior.sources) ? c.prior.sources.slice(0, 5) : [] } : null,
+    })).filter(c => c.id && c.claim);
+    stream.send('progress', { message: `Getting a second opinion on ${claims.length} claim${claims.length === 1 ? '' : 's'}...` });
+    const { results, stopReason } = await verifyAll(article, claims, { styleGuide, articleLinks, meter, stream, secondOpinion: true });
+    let reviewed = results;
+    if (!stream.closed) {
+      stream.send('progress', { message: 'Final review...' });
+      const reviewMeter = { cost: meter.cost };
+      reviewed = await reviewFlags(results, claims, { styleGuide, meter: reviewMeter });
+      meter.cost = reviewMeter.cost;
+    }
+    const priorById = new Map(claims.map(c => [c.id, c.prior]));
+    const out = reviewed.map(r => ({ ...r, secondOpinion: true, changed: !r.unchecked && priorById.get(r.id)?.verdict !== r.verdict, priorVerdict: priorById.get(r.id)?.verdict || null }));
+    stream.send('final', { results: out, cost: meter.cost, capped: !!stopReason && !stream.closed, skipped: Math.max(0, input.length - MAX_SECOND_OPINION) });
+    if (!stopReason && !stream.closed) await estimates.recordRun({ kind: 'secondOpinion', claims: claims.length, cost: meter.cost });
+    stream.send('done');
+  } catch (error) {
+    console.error('Second opinion error:', error);
+    stream.send('error', { error: errorMessage(error) });
+    stream.send('done');
+  } finally {
+    console.log(`[fact-check] second opinion finished; estimated cost $${meter.cost.toFixed(2)}`);
+    stream.end();
   }
 });
 
@@ -1097,7 +1219,9 @@ app.get('/api/admin/state', requireAdmin, async (req, res) => {
       scopes: rules.scopeList(),
       models: await modelcheck.status(),
       usage: await storage.usageSummary(30),
+      budget: await budget.status(),
       notificationsConfigured: notificationsConfigured(),
+      security: { appPasswordSet: !!process.env.APP_PASSWORD, sessionSecretSet: !!process.env.SESSION_SECRET },
     });
   } catch (e) {
     res.status(500).json({ error: errorMessage(e) });
@@ -1122,6 +1246,15 @@ app.put('/api/admin/rules/:id', requireAdmin, async (req, res) => {
 app.delete('/api/admin/rules/:id', requireAdmin, async (req, res) => {
   try { await rules.deleteRule(Number(req.params.id)); res.json({ success: true }); }
   catch (e) { res.status(400).json({ error: errorMessage(e) }); }
+});
+
+app.post('/api/admin/budget', requireAdmin, async (req, res) => {
+  try {
+    await budget.setLimits(req.body || {});
+    res.json(await budget.status());
+  } catch (e) {
+    res.status(400).json({ error: errorMessage(e) });
+  }
 });
 
 app.post('/api/admin/models/check', requireAdmin, async (req, res) => {
@@ -1572,7 +1705,8 @@ function tursoStore() {
 
 initDatabase().then(async () => {
   await storage.initStorage(tursoStore());
-  setUsageSink(storage.recordUsage);
+  setUsageSink(async (rec) => { await storage.recordUsage(rec); await budget.checkAlerts(); });
+  setBudgetGuard(budget.guard);
   await modelcheck.loadOverrides();
   modelcheck.startModelChecks();
   app.listen(PORT, () => {
