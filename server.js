@@ -579,6 +579,9 @@ app.post('/api/social', async (req, res) => {
 const IG_SCHEMA = {
   type: 'object',
   properties: {
+    // Asked first, so the model decides whether the piece really has a
+    // headline number before it starts filling cards.
+    central_number: { type: 'string', description: 'If the argument of the piece rests on one striking number that a reader would remember, state it and why it matters to the argument (one sentence). Otherwise an empty string. Most essays have none.' },
     title: { type: 'string', description: 'Cover title, at most ~70 characters' },
     author: { type: 'string', description: 'Author name, or empty string if unknown' },
     cards: {
@@ -586,10 +589,10 @@ const IG_SCHEMA = {
       items: {
         type: 'object',
         properties: {
-          kind: { type: 'string', enum: ['quote', 'stat', 'point'] },
+          kind: { type: 'string', enum: ['quote', 'point', 'stat'] },
           text: { type: 'string' },
           highlight: { type: 'string', description: 'A 2-8 word phrase copied exactly from text, or empty string' },
-          stat: { type: 'string', description: 'For stat cards: the figure, e.g. "34%" or "8 in 10"; otherwise empty string' },
+          stat: { type: 'string', description: 'Only for a stat card (rare): the figure, e.g. "34%" or "8 in 10"; otherwise empty string' },
           attribution: { type: 'string', description: 'For quote cards: who said it (the author, unless the passage quotes someone else); otherwise empty string' },
         },
         required: ['kind', 'text', 'highlight', 'stat', 'attribution'],
@@ -597,7 +600,7 @@ const IG_SCHEMA = {
       },
     },
   },
-  required: ['title', 'author', 'cards'],
+  required: ['central_number', 'title', 'author', 'cards'],
   additionalProperties: false,
 };
 
@@ -624,14 +627,14 @@ app.post('/api/ig-cards', async (req, res) => {
 ${article}
 </article>
 ${currentTitle ? `\n<title>${currentTitle}</title>\nUse this as the cover title (you may shorten it only if it's over 70 characters).\n` : '\nThere is no title yet: write a short, strong cover title (title case, under 70 characters).\n'}${author ? `<author>${author}</author>\n` : '\nInfer the author from the text if it is stated; otherwise use an empty string.\n'}${editorNotes(guidance)}${revisionBlock(history, feedback)}
-Write exactly ${contentCards} content cards for a ${count}-card carousel (the cover and closing card are added automatically). Order them so they build: hook first, then evidence or argument, ending on the strongest line.
+Write exactly ${contentCards} content cards for a ${count}-card carousel (the cover and closing card are added automatically). Order them so the argument builds: open with the line most likely to stop a scrolling reader, develop the idea, and end on the strongest line. Choose each card for how well it carries the essay's argument, not to fill a format.
 
 Card kinds:
 - "quote": a passage copied EXACTLY from the article — same words, same punctuation, contiguous, no ellipses, no changes. 12-40 words; shorter is better. It must make sense on its own. attribution = the author, unless the passage is itself quoting someone else, in which case attribution = that person (e.g. "Neil Gross").
-- "stat": only when the article reports a striking number. stat = the figure as it should appear big (e.g. "34%", "8 in 10", "600+"); text = one plain sentence (max 30 words) explaining it, using only facts stated in the article.
 - "point": the essay's argument in one punchy sentence (max 25 words), in Persuasion's voice. Not presented as a quotation.
+- "stat": rare. Use one only if you named a central_number above, and only for that number: a figure the argument genuinely rests on and a reader would remember. Most essays have no such number, and then there is no stat card. A number that is background, incidental, or simply the most quantitative thing in the piece does not qualify; if in doubt, leave it out. stat = the figure as it should appear big (e.g. "34%", "8 in 10", "600+"); text = one plain sentence (max 30 words) explaining it, using only facts stated in the article.
 
-Use at most one stat card and at most one point card; the rest should be quotes. For each card, highlight = the 2-8 word phrase that should be emphasized, copied exactly from text (or empty string).
+Use at most one point card and at most one stat card (usually none); the rest should be quotes. A quote that happens to contain a number is fine when it's the best line. For each card, highlight = the 2-8 word phrase that should be emphasized, copied exactly from text (or empty string).
 Never invent facts. Keep any *italic* markup (e.g. book titles) exactly as in the article.`;
 
     const { json } = await callClaude({ task: 'ig-cards', tier: 'standard', effort: 'high', system, prompt, schema: IG_SCHEMA, maxTokens: 12000 });
